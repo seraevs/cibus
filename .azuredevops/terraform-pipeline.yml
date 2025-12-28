@@ -1,0 +1,347 @@
+# Azure DevOps Pipeline for Terraform Infrastructure Deployment
+#
+# This pipeline deploys the Hub-Spoke network architecture and AKS cluster
+# using Terraform with proper state management and runtime parameter checkbox.
+#
+# Prerequisites:
+#   1. Azure Service Connection configured in Azure DevOps
+#   2. Storage account for Terraform state (created by bootstrap script)
+#   3. Variable group 'terraform-vars' with required secrets
+#
+# Trigger: main branch changes in terraform/ directory
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - terraform/**
+      - .azuredevops/terraform-pipeline.yml
+
+# Don't trigger on PR by default - use separate PR validation pipeline
+pr: none
+
+# Runtime Parameters - shown when manually running the pipeline
+parameters:
+  - name: terraformApply
+    displayName: '☑️ Apply Terraform Changes (check to deploy infrastructure)'
+    type: boolean
+    default: false
+  
+  - name: environment
+    displayName: 'Environment'
+    type: string
+    default: 'dev'
+    values:
+      - dev
+      - staging
+      - production
+
+variables:
+  - group: terraform-vars  # Variable group containing secrets
+  - name: terraformVersion
+    value: '1.6.0'
+  - name: workingDirectory
+    value: '$(System.DefaultWorkingDirectory)/terraform'
+  - name: backendResourceGroup
+    value: 'tfstate-rg'
+  - name: backendStorageAccount
+    value: 'tfstatecibus'
+  - name: backendContainerName
+    value: 'tfstate'
+  - name: backendKey
+    value: 'cibus-infrastructure.tfstate'
+  - name: approverEmail
+    value: 'devops@cibus.com'  # Email for approval notifications
+
+stages:
+  # Stage 1: Validate and Plan
+  - stage: Plan
+    displayName: 'Terraform Plan'
+    jobs:
+      - job: TerraformPlan
+        displayName: 'Run Terraform Plan'
+        pool:
+          vmImage: 'ubuntu-latest'
+        
+        steps:
+          # Install Terraform
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform $(terraformVersion)'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          # Azure CLI login for backend access
+          - task: AzureCLI@2
+            displayName: 'Azure CLI Login'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "Logged in to Azure"
+                az account show
+
+          # Terraform Init
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: '$(workingDirectory)'
+              backendServiceArm: '$(azureServiceConnection)'
+              backendAzureRmResourceGroupName: '$(backendResourceGroup)'
+              backendAzureRmStorageAccountName: '$(backendStorageAccount)'
+              backendAzureRmContainerName: '$(backendContainerName)'
+              backendAzureRmKey: '$(backendKey)'
+
+          # Terraform Validate
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Validate'
+            inputs:
+              provider: 'azurerm'
+              command: 'validate'
+              workingDirectory: '$(workingDirectory)'
+
+          # Terraform Format Check
+          - script: |
+              terraform fmt -check -recursive
+            displayName: 'Check Terraform Formatting'
+            workingDirectory: '$(workingDirectory)'
+            continueOnError: true
+
+          # Security Scan with Checkov
+          - script: |
+              pip install checkov
+              checkov -d . --framework terraform --soft-fail
+            displayName: 'Run Checkov Security Scan'
+            workingDirectory: '$(workingDirectory)'
+            continueOnError: true
+
+          # Terraform Plan
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Plan'
+            inputs:
+              provider: 'azurerm'
+              command: 'plan'
+              workingDirectory: '$(workingDirectory)'
+              environmentServiceNameAzureRM: '$(azureServiceConnection)'
+              commandOptions: '-out=$(Build.ArtifactStagingDirectory)/tfplan'
+
+          # Show Plan Output
+          - script: |
+              terraform show $(Build.ArtifactStagingDirectory)/tfplan
+            displayName: 'Show Terraform Plan'
+            workingDirectory: '$(workingDirectory)'
+
+          # Plan Review Notice
+          - script: |
+              echo "========================================"
+              echo "TERRAFORM PLAN COMPLETE"
+              echo "========================================"
+              echo ""
+              echo "Review the plan output above carefully."
+              echo ""
+              echo "⚠️  NEXT STEPS:"
+              echo ""
+              if [ "${{ parameters.terraformApply }}" = "true" ]; then
+                echo "✅ 'Apply Terraform Changes' checkbox is CHECKED"
+                echo "➡️  The Apply stage will run automatically"
+                echo "➡️  Infrastructure changes will be deployed"
+              else
+                echo "❌ 'Apply Terraform Changes' checkbox is NOT CHECKED"
+                echo "➡️  The Apply stage will be SKIPPED"
+                echo "➡️  No infrastructure changes will be made"
+                echo ""
+                echo "To deploy infrastructure:"
+                echo "1. Review the plan output above"
+                echo "2. Re-run this pipeline"
+                echo "3. Check the 'Apply Terraform Changes' checkbox"
+              fi
+              echo ""
+              echo "========================================"
+            displayName: 'Plan Review Notice'
+
+          # Publish Plan Artifact
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Terraform Plan'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/tfplan'
+              artifact: 'terraform-plan'
+              publishLocation: 'pipeline'
+
+          # Publish Terraform Files for Apply Stage
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Terraform Files'
+            inputs:
+              targetPath: '$(workingDirectory)'
+              artifact: 'terraform-files'
+              publishLocation: 'pipeline'
+
+  # Stage 2: Apply Infrastructure (Only if checkbox is checked)
+  - stage: Apply
+    displayName: 'Terraform Apply'
+    dependsOn: Plan
+    condition: and(succeeded(), eq('${{ parameters.terraformApply }}', 'true'))
+    jobs:
+      - deployment: TerraformApply
+        displayName: 'Apply Terraform Changes'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: '${{ parameters.environment }}'  # Deployment environment
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                # Show deployment notice
+                - script: |
+                    echo "========================================"
+                    echo "TERRAFORM APPLY STARTING"
+                    echo "========================================"
+                    echo "Environment: ${{ parameters.environment }}"
+                    echo "Apply Checkbox: ${{ parameters.terraformApply }}"
+                    echo "This will deploy infrastructure changes!"
+                    echo "========================================"
+                  displayName: 'Deployment Notice'
+                # Download Artifacts
+                - download: current
+                  artifact: terraform-plan
+
+                - download: current
+                  artifact: terraform-files
+
+                # Install Terraform
+                - task: TerraformInstaller@1
+                  displayName: 'Install Terraform $(terraformVersion)'
+                  inputs:
+                    terraformVersion: $(terraformVersion)
+
+                # Copy Terraform files to working directory
+                - task: CopyFiles@2
+                  displayName: 'Copy Terraform Files'
+                  inputs:
+                    SourceFolder: '$(Pipeline.Workspace)/terraform-files'
+                    Contents: '**'
+                    TargetFolder: '$(System.DefaultWorkingDirectory)/terraform'
+
+                # Terraform Init (required before apply)
+                - task: TerraformTaskV4@4
+                  displayName: 'Terraform Init'
+                  inputs:
+                    provider: 'azurerm'
+                    command: 'init'
+                    workingDirectory: '$(System.DefaultWorkingDirectory)/terraform'
+                    backendServiceArm: '$(azureServiceConnection)'
+                    backendAzureRmResourceGroupName: '$(backendResourceGroup)'
+                    backendAzureRmStorageAccountName: '$(backendStorageAccount)'
+                    backendAzureRmContainerName: '$(backendContainerName)'
+                    backendAzureRmKey: '$(backendKey)'
+
+                # Terraform Apply
+                - task: TerraformTaskV4@4
+                  displayName: 'Terraform Apply'
+                  inputs:
+                    provider: 'azurerm'
+                    command: 'apply'
+                    workingDirectory: '$(System.DefaultWorkingDirectory)/terraform'
+                    environmentServiceNameAzureRM: '$(azureServiceConnection)'
+                    commandOptions: '$(Pipeline.Workspace)/terraform-plan/tfplan'
+
+                # Get AKS Credentials
+                - task: AzureCLI@2
+                  displayName: 'Get AKS Credentials'
+                  inputs:
+                    azureSubscription: '$(azureServiceConnection)'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      # Get AKS cluster name and resource group from Terraform output
+                      cd $(System.DefaultWorkingDirectory)/terraform
+                      AKS_NAME=$(terraform output -raw aks_cluster_name)
+                      AKS_RG=$(terraform output -raw resource_group_name)
+                      
+                      echo "Getting credentials for AKS: $AKS_NAME in RG: $AKS_RG"
+                      az aks get-credentials --resource-group $AKS_RG --name $AKS_NAME --overwrite-existing
+                      
+                      # Verify connection
+                      kubectl cluster-info
+                      kubectl get nodes
+
+                # Save kubeconfig as artifact for ArgoCD pipeline
+                - task: PublishPipelineArtifact@1
+                  displayName: 'Publish Kubeconfig'
+                  inputs:
+                    targetPath: '$(HOME)/.kube/config'
+                    artifact: 'kubeconfig'
+                    publishLocation: 'pipeline'
+
+                # Output Summary
+                - task: AzureCLI@2
+                  displayName: 'Output Infrastructure Summary'
+                  inputs:
+                    azureSubscription: '$(azureServiceConnection)'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      cd $(System.DefaultWorkingDirectory)/terraform
+                      echo "=== Infrastructure Deployment Complete ==="
+                      echo ""
+                      echo "AKS Cluster: $(terraform output -raw aks_cluster_name)"
+                      echo "Resource Group: $(terraform output -raw resource_group_name)"
+                      echo "Hub VNet: $(terraform output -raw hub_vnet_name)"
+                      echo "Spoke VNet: $(terraform output -raw spoke_vnet_name)"
+                      echo ""
+                      echo "Next step: Deploy ArgoCD using argocd-pipeline.yml"
+
+  # Stage 3: Post-Deployment Validation (Only if Apply ran)
+  - stage: Validate
+    displayName: 'Post-Deployment Validation'
+    dependsOn: Apply
+    condition: and(succeeded(), eq('${{ parameters.terraformApply }}', 'true'))
+    jobs:
+      - job: ValidationTests
+        displayName: 'Run Validation Tests'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          # Download kubeconfig
+          - download: current
+            artifact: kubeconfig
+
+          - task: AzureCLI@2
+            displayName: 'Validate Infrastructure'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                # Use downloaded kubeconfig
+                export KUBECONFIG=$(Pipeline.Workspace)/kubeconfig/config
+                
+                echo "=== Running Infrastructure Validation ==="
+                
+                # Check AKS nodes are ready
+                echo "Checking AKS nodes..."
+                kubectl get nodes
+                NOT_READY=$(kubectl get nodes --no-headers | grep -v Ready | wc -l)
+                if [ $NOT_READY -gt 0 ]; then
+                  echo "ERROR: Some nodes are not ready"
+                  exit 1
+                fi
+                
+                # Check system pods
+                echo "Checking system pods..."
+                kubectl get pods -n kube-system
+                
+                # Verify network configuration
+                echo "Verifying network policy support..."
+                kubectl get pods -n kube-system | grep calico || echo "Network policy provider not found"
+                
+                echo "=== Validation Complete ==="
+
+# TODO: Add cost estimation step using Infracost
+# TODO: Add compliance scanning with Azure Policy
+# TODO: Implement automated rollback on validation failure
+# TODO: Add Slack/Teams notification on deployment status
+# TODO: Add drift detection job to check for manual changes

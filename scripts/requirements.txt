@@ -1,0 +1,2 @@
+azure-identity>=1.14.0
+azure-mgmt-privatedns>=1.1.0

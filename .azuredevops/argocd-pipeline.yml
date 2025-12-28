@@ -1,0 +1,405 @@
+# Azure DevOps Pipeline for ArgoCD Installation and Application Deployment
+#
+# This pipeline:
+# 1. Installs ArgoCD on AKS cluster
+# 2. Configures ArgoCD
+# 3. Deploys the Hello World API application
+#
+# Prerequisites:
+#   1. AKS cluster already deployed (terraform-pipeline.yml must run first)
+#   2. kubectl access to the cluster
+#   3. Variable group 'argocd-vars' configured
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - argocd/**
+      - kubernetes/**
+      - .azuredevops/argocd-pipeline.yml
+
+pr: none
+
+variables:
+  - group: argocd-vars
+  - name: argoCDVersion
+    value: 'v2.9.3'
+  - name: argoCDNamespace
+    value: 'argocd'
+  - name: appNamespace
+    value: 'cibus-app'
+
+stages:
+  # Stage 1: Install ArgoCD
+  - stage: InstallArgoCD
+    displayName: 'Install ArgoCD'
+    jobs:
+      - job: DeployArgoCD
+        displayName: 'Deploy ArgoCD to AKS'
+        pool:
+          vmImage: 'ubuntu-latest'
+        
+        steps:
+          # Get AKS credentials
+          - task: AzureCLI@2
+            displayName: 'Get AKS Credentials'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                az aks get-credentials \
+                  --resource-group $(aksResourceGroup) \
+                  --name $(aksClusterName) \
+                  --overwrite-existing
+                
+                kubectl cluster-info
+                kubectl get nodes
+
+          # Create ArgoCD namespace
+          - task: Kubernetes@1
+            displayName: 'Create ArgoCD Namespace'
+            inputs:
+              connectionType: 'Azure Resource Manager'
+              azureSubscriptionEndpoint: '$(azureServiceConnection)'
+              azureResourceGroup: '$(aksResourceGroup)'
+              kubernetesCluster: '$(aksClusterName)'
+              command: 'apply'
+              useConfigurationFile: true
+              inline: |
+                apiVersion: v1
+                kind: Namespace
+                metadata:
+                  name: $(argoCDNamespace)
+
+          # Install ArgoCD
+          - script: |
+              echo "Installing ArgoCD $(argoCDVersion)..."
+              kubectl apply -n $(argoCDNamespace) -f https://raw.githubusercontent.com/argoproj/argo-cd/$(argoCDVersion)/manifests/install.yaml
+              
+              echo "Waiting for ArgoCD to be ready..."
+              kubectl wait --for=condition=available --timeout=600s \
+                deployment/argocd-server -n $(argoCDNamespace)
+              
+              kubectl get pods -n $(argoCDNamespace)
+            displayName: 'Install ArgoCD'
+
+          # Patch ArgoCD server for LoadBalancer (optional)
+          - script: |
+              # Change to LoadBalancer if you want external access
+              # For production, use Ingress with TLS
+              kubectl patch svc argocd-server -n $(argoCDNamespace) -p '{"spec": {"type": "LoadBalancer"}}'
+            displayName: 'Expose ArgoCD Server'
+            continueOnError: true
+
+          # Get ArgoCD admin password
+          - script: |
+              echo "Waiting for ArgoCD initial admin secret..."
+              sleep 30
+              
+              ARGOCD_PASSWORD=$(kubectl -n $(argoCDNamespace) get secret argocd-initial-admin-secret \
+                -o jsonpath="{.data.password}" | base64 -d)
+              
+              echo "##vso[task.setvariable variable=argoCDPassword;isSecret=true]$ARGOCD_PASSWORD"
+              echo "ArgoCD admin password retrieved (stored as secret variable)"
+            displayName: 'Get ArgoCD Admin Password'
+
+          # Install ArgoCD CLI
+          - script: |
+              curl -sSL -o /tmp/argocd https://github.com/argoproj/argo-cd/releases/download/$(argoCDVersion)/argocd-linux-amd64
+              chmod +x /tmp/argocd
+              sudo mv /tmp/argocd /usr/local/bin/argocd
+              argocd version --client
+            displayName: 'Install ArgoCD CLI'
+
+          # Wait for ArgoCD to be fully ready
+          - script: |
+              echo "Waiting for all ArgoCD components to be ready..."
+              kubectl wait --for=condition=ready pod \
+                -l app.kubernetes.io/name=argocd-server \
+                -n $(argoCDNamespace) \
+                --timeout=300s
+            displayName: 'Wait for ArgoCD Components'
+
+          # Output ArgoCD server URL
+          - task: AzureCLI@2
+            displayName: 'Get ArgoCD Server URL'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "=== ArgoCD Installation Complete ==="
+                echo ""
+                echo "Namespace: $(argoCDNamespace)"
+                echo ""
+                
+                # Get LoadBalancer IP (if configured)
+                EXTERNAL_IP=$(kubectl get svc argocd-server -n $(argoCDNamespace) -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+                
+                if [ ! -z "$EXTERNAL_IP" ]; then
+                  echo "ArgoCD Server URL: https://$EXTERNAL_IP"
+                  echo "Username: admin"
+                  echo "Password: (stored in secret variable)"
+                else
+                  echo "ArgoCD Server is not exposed externally (ClusterIP)"
+                  echo "Use port-forward to access:"
+                  echo "kubectl port-forward svc/argocd-server -n $(argoCDNamespace) 8080:443"
+                fi
+
+  # Stage 2: Configure ArgoCD
+  - stage: ConfigureArgoCD
+    displayName: 'Configure ArgoCD'
+    dependsOn: InstallArgoCD
+    jobs:
+      - job: SetupArgoCD
+        displayName: 'Configure ArgoCD Settings'
+        pool:
+          vmImage: 'ubuntu-latest'
+        
+        steps:
+          - task: AzureCLI@2
+            displayName: 'Get AKS Credentials'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                az aks get-credentials \
+                  --resource-group $(aksResourceGroup) \
+                  --name $(aksClusterName) \
+                  --overwrite-existing
+
+          # Apply AppProject
+          - task: Kubernetes@1
+            displayName: 'Create ArgoCD AppProject'
+            inputs:
+              connectionType: 'Azure Resource Manager'
+              azureSubscriptionEndpoint: '$(azureServiceConnection)'
+              azureResourceGroup: '$(aksResourceGroup)'
+              kubernetesCluster: '$(aksClusterName)'
+              command: 'apply'
+              useConfigurationFile: true
+              configuration: '$(System.DefaultWorkingDirectory)/argocd/appproject.yaml'
+
+          # Configure repository credentials (if needed)
+          - script: |
+              # If using private Git repo, add credentials here
+              # For public repos, this step can be skipped
+              
+              echo "Repository configuration skipped (using public repo)"
+              # Example for private repo:
+              # argocd repo add https://github.com/cibus/hello-world-api.git \
+              #   --username $(gitUsername) \
+              #   --password $(gitPassword)
+            displayName: 'Configure Git Repository'
+
+          # Update ArgoCD ConfigMap for settings
+          - script: |
+              kubectl patch configmap argocd-cm -n $(argoCDNamespace) --type merge -p '{
+                "data": {
+                  "timeout.reconciliation": "180s",
+                  "statusbadge.enabled": "true"
+                }
+              }'
+            displayName: 'Update ArgoCD Configuration'
+
+  # Stage 3: Deploy Application
+  - stage: DeployApplication
+    displayName: 'Deploy Hello World API'
+    dependsOn: ConfigureArgoCD
+    jobs:
+      - deployment: DeployApp
+        displayName: 'Deploy Application via ArgoCD'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: 'Get AKS Credentials'
+                  inputs:
+                    azureSubscription: '$(azureServiceConnection)'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az aks get-credentials \
+                        --resource-group $(aksResourceGroup) \
+                        --name $(aksClusterName) \
+                        --overwrite-existing
+
+                # Create application namespace
+                - script: |
+                    kubectl create namespace $(appNamespace) --dry-run=client -o yaml | kubectl apply -f -
+                  displayName: 'Create Application Namespace'
+
+                # Build and push Docker image to ACR
+                - task: Docker@2
+                  displayName: 'Build Docker Image'
+                  inputs:
+                    containerRegistry: '$(acrServiceConnection)'
+                    repository: 'hello-world-api'
+                    command: 'build'
+                    Dockerfile: '$(System.DefaultWorkingDirectory)/kubernetes/Dockerfile'
+                    buildContext: '$(System.DefaultWorkingDirectory)/kubernetes'
+                    tags: |
+                      $(Build.BuildId)
+                      latest
+
+                - task: Docker@2
+                  displayName: 'Push Docker Image to ACR'
+                  inputs:
+                    containerRegistry: '$(acrServiceConnection)'
+                    repository: 'hello-world-api'
+                    command: 'push'
+                    tags: |
+                      $(Build.BuildId)
+                      latest
+
+                # Update deployment manifest with new image tag
+                - script: |
+                    ACR_NAME=$(echo "$(acrServiceConnection)" | cut -d'.' -f1)
+                    sed -i "s|<ACR_NAME>|$ACR_NAME|g" $(System.DefaultWorkingDirectory)/kubernetes/deployment.yaml
+                    sed -i "s|:latest|:$(Build.BuildId)|g" $(System.DefaultWorkingDirectory)/kubernetes/deployment.yaml
+                    
+                    cat $(System.DefaultWorkingDirectory)/kubernetes/deployment.yaml
+                  displayName: 'Update Image Tag in Manifest'
+
+                # Commit updated manifest to Git (for GitOps)
+                - script: |
+                    git config --global user.email "pipeline@cibus.com"
+                    git config --global user.name "Azure Pipeline"
+                    
+                    git add kubernetes/deployment.yaml
+                    git commit -m "Update image tag to $(Build.BuildId)" || echo "No changes to commit"
+                    
+                    # Push to Git repo (requires Git credentials configured)
+                    # git push origin main
+                  displayName: 'Commit Updated Manifest'
+                  continueOnError: true
+
+                # Apply ArgoCD Application manifest
+                - task: Kubernetes@1
+                  displayName: 'Deploy ArgoCD Application'
+                  inputs:
+                    connectionType: 'Azure Resource Manager'
+                    azureSubscriptionEndpoint: '$(azureServiceConnection)'
+                    azureResourceGroup: '$(aksResourceGroup)'
+                    kubernetesCluster: '$(aksClusterName)'
+                    command: 'apply'
+                    useConfigurationFile: true
+                    configuration: '$(System.DefaultWorkingDirectory)/argocd/application.yaml'
+
+                # Wait for application to sync
+                - script: |
+                    echo "Waiting for ArgoCD to sync the application..."
+                    
+                    # Wait up to 5 minutes for sync
+                    for i in {1..30}; do
+                      STATUS=$(kubectl get application hello-world-api -n $(argoCDNamespace) -o jsonpath='{.status.sync.status}')
+                      HEALTH=$(kubectl get application hello-world-api -n $(argoCDNamespace) -o jsonpath='{.status.health.status}')
+                      
+                      echo "Sync Status: $STATUS | Health: $HEALTH"
+                      
+                      if [ "$STATUS" == "Synced" ] && [ "$HEALTH" == "Healthy" ]; then
+                        echo "Application successfully deployed!"
+                        exit 0
+                      fi
+                      
+                      sleep 10
+                    done
+                    
+                    echo "Timeout waiting for application to be healthy"
+                    kubectl get application hello-world-api -n $(argoCDNamespace) -o yaml
+                    exit 1
+                  displayName: 'Wait for Application Sync'
+
+                # Verify deployment
+                - script: |
+                    echo "=== Application Deployment Status ==="
+                    kubectl get all -n $(appNamespace)
+                    
+                    echo ""
+                    echo "=== Pod Status ==="
+                    kubectl get pods -n $(appNamespace) -o wide
+                    
+                    echo ""
+                    echo "=== Service Status ==="
+                    kubectl get svc -n $(appNamespace)
+                  displayName: 'Verify Deployment'
+
+  # Stage 4: Test Self-Healing
+  - stage: TestSelfHealing
+    displayName: 'Test ArgoCD Self-Healing'
+    dependsOn: DeployApplication
+    condition: succeeded()
+    jobs:
+      - job: SelfHealingTest
+        displayName: 'Verify Self-Healing Functionality'
+        pool:
+          vmImage: 'ubuntu-latest'
+        
+        steps:
+          - task: AzureCLI@2
+            displayName: 'Get AKS Credentials'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                az aks get-credentials \
+                  --resource-group $(aksResourceGroup) \
+                  --name $(aksClusterName) \
+                  --overwrite-existing
+
+          # Test self-healing by modifying deployment
+          - script: |
+              echo "=== Testing ArgoCD Self-Healing ==="
+              
+              # Get current replica count
+              ORIGINAL_REPLICAS=$(kubectl get deployment hello-world-api -n $(appNamespace) -o jsonpath='{.spec.replicas}')
+              echo "Original replicas: $ORIGINAL_REPLICAS"
+              
+              # Manually change replicas (should be reverted by ArgoCD)
+              echo "Manually scaling deployment to 10 replicas..."
+              kubectl scale deployment hello-world-api -n $(appNamespace) --replicas=10
+              
+              sleep 5
+              MODIFIED_REPLICAS=$(kubectl get deployment hello-world-api -n $(appNamespace) -o jsonpath='{.spec.replicas}')
+              echo "Modified replicas: $MODIFIED_REPLICAS"
+              
+              # Wait for ArgoCD to self-heal
+              echo "Waiting for ArgoCD to self-heal (revert to $ORIGINAL_REPLICAS replicas)..."
+              
+              for i in {1..30}; do
+                CURRENT_REPLICAS=$(kubectl get deployment hello-world-api -n $(appNamespace) -o jsonpath='{.spec.replicas}')
+                echo "Attempt $i: Current replicas = $CURRENT_REPLICAS"
+                
+                if [ "$CURRENT_REPLICAS" == "$ORIGINAL_REPLICAS" ]; then
+                  echo "✅ Self-healing successful! Replicas reverted to $ORIGINAL_REPLICAS"
+                  exit 0
+                fi
+                
+                sleep 10
+              done
+              
+              echo "❌ Self-healing did not occur within timeout"
+              exit 1
+            displayName: 'Test Self-Healing'
+
+          # Summary
+          - script: |
+              echo "=== Self-Healing Test Complete ==="
+              echo "ArgoCD automatically reverted manual changes to the cluster"
+              echo "This ensures configuration drift is prevented"
+            displayName: 'Test Summary'
+
+# TODO: Add integration tests for the deployed application
+# TODO: Implement blue-green or canary deployment strategy
+# TODO: Add ArgoCD UI access via Azure AD authentication
+# TODO: Configure ArgoCD notifications (Slack/Teams/Email)
+# TODO: Implement automated rollback on health check failures

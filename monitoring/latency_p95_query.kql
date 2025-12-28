@@ -1,0 +1,77 @@
+// KQL Query: Calculate 95th percentile latency over the last 24 hours
+//
+// This query analyzes application response times from Application Insights
+// and calculates the 95th percentile latency for the last 24 hours.
+//
+// Usage:
+//   1. Open Azure Portal
+//   2. Navigate to your Log Analytics Workspace or Application Insights
+//   3. Click on "Logs"
+//   4. Paste this query and click "Run"
+
+requests
+| where timestamp > ago(24h)
+| where success == true  // Only successful requests
+| summarize 
+    percentile_95 = percentile(duration, 95),
+    percentile_50 = percentile(duration, 50),
+    percentile_99 = percentile(duration, 99),
+    avg_duration = avg(duration),
+    request_count = count()
+    by bin(timestamp, 1h)
+| project 
+    timestamp,
+    percentile_95_ms = percentile_95,
+    percentile_50_ms = percentile_50,
+    percentile_99_ms = percentile_99,
+    avg_duration_ms = avg_duration,
+    request_count
+| order by timestamp desc
+
+// Alternative query for AKS Container Insights
+// Use this if you're using Container Insights instead of Application Insights
+/*
+ContainerLog
+| where TimeGenerated > ago(24h)
+| where LogEntry contains "response_time"
+| extend response_time = todouble(extract("response_time=(\\d+)", 1, LogEntry))
+| where isnotnull(response_time)
+| summarize 
+    percentile_95 = percentile(response_time, 95),
+    percentile_50 = percentile(response_time, 50),
+    percentile_99 = percentile(response_time, 99)
+    by bin(TimeGenerated, 1h)
+| order by TimeGenerated desc
+*/
+
+// Query to get latency broken down by operation
+/*
+requests
+| where timestamp > ago(24h)
+| summarize 
+    p95 = percentile(duration, 95),
+    p50 = percentile(duration, 50),
+    count = count()
+    by operation_Name
+| order by p95 desc
+*/
+
+// Query to identify slow requests (above 95th percentile)
+/*
+let threshold = toscalar(
+    requests
+    | where timestamp > ago(24h)
+    | summarize percentile(duration, 95)
+);
+requests
+| where timestamp > ago(24h)
+| where duration > threshold
+| project 
+    timestamp,
+    operation_Name,
+    url,
+    duration,
+    resultCode
+| order by duration desc
+| take 100
+*/

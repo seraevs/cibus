@@ -1,0 +1,50 @@
+// KQL Query: Monitor 5xx error rate
+//
+// This query calculates the percentage of 5xx errors and can be used
+// as a metric for the Azure Monitor Alert defined in Terraform.
+//
+// Returns the 5xx error rate as a percentage over 5-minute windows.
+
+requests
+| where timestamp > ago(1h)
+| summarize 
+    total_requests = count(),
+    error_5xx_count = countif(resultCode startswith "5")
+    by bin(timestamp, 5m)
+| extend error_rate_percentage = (todouble(error_5xx_count) / todouble(total_requests)) * 100
+| project 
+    timestamp,
+    total_requests,
+    error_5xx_count,
+    error_rate_percentage
+| order by timestamp desc
+
+// Alert condition: error_rate_percentage > 5.0
+
+// Query to identify which endpoints are causing 5xx errors
+/*
+requests
+| where timestamp > ago(1h)
+| where resultCode startswith "5"
+| summarize 
+    error_count = count(),
+    sample_errors = take_any(resultCode, 5)
+    by operation_Name, url
+| order by error_count desc
+*/
+
+// Query to see error trends over time
+/*
+requests
+| where timestamp > ago(24h)
+| summarize 
+    total = count(),
+    errors_4xx = countif(resultCode startswith "4"),
+    errors_5xx = countif(resultCode startswith "5")
+    by bin(timestamp, 1h)
+| extend 
+    error_4xx_rate = (todouble(errors_4xx) / todouble(total)) * 100,
+    error_5xx_rate = (todouble(errors_5xx) / todouble(total)) * 100
+| project timestamp, error_4xx_rate, error_5xx_rate
+| render timechart
+*/
